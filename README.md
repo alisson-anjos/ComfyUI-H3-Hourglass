@@ -79,18 +79,22 @@ The Hourglass changes only the middle:
 ```
 blocks 0-3      native tokens (32x32 px)     read the fine detail
    |  merge each 2x2 group of tokens into one, using their mean
-blocks 4-33     merged tokens (64x64 px)     decide the scene, 4x fewer video tokens
+blocks 4-33     merged tokens (64x64 px)     most of the work, 2.5x to 4x fewer video tokens
    |  split
 blocks 34-49    native tokens (32x32 px)     redraw the fine detail
 ```
 
 The name comes from this shape: wide, narrow, wide.
 
+With `face_percent` 20 the middle blocks work on 2.5x fewer video tokens; with 0, on 4x fewer.
+
 Three details make it work on a model that was never trained for it:
 
 1. **Only the change is copied back.** The four native tokens keep the detail they had after block 3. The node adds what the middle blocks changed: `fine + (merged_out - merged_in)`.
 2. **Positions stay correct.** H3 gives each token its own rotary position. A merged token gets the average position of the four it replaces, so both sizes can share one sequence.
 3. **Faces are protected.** A face smaller than about 80 px covers little more than one merged token, and it deforms. H3 already "knows" where it is drawing faces, so a small linear probe (22 KB, included) reads that from block 28. In the next step, the 20% of the picture most likely to hold faces keeps its native tokens.
+
+**Full explanation:** [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) covers every stage, the token counts, what fails and why, the comparison with Token Merging, and ideas to try.
 
 ## Node reference
 
