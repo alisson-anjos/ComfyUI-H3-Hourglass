@@ -1,0 +1,13 @@
+[project]
+name = "comfyui-h3-hourglass"
+description = "Token Hourglass for MiniMax-H3 Video: up to 1.85x faster sampling at 2K, without training. The middle blocks work on merged tokens, and small faces stay on native tokens."
+version = "1.0.0"
+license = {file = "LICENSE"}
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/alisson-anjos/ComfyUI-H3-Hourglass"
+
+[tool.comfy]
+PublisherId = "alisson-anjos"
+DisplayName = "ComfyUI-H3-Hourglass"

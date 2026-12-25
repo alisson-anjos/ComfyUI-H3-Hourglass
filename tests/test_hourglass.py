@@ -1,0 +1,220 @@
+"""Run with ComfyUI and the parent folder of this repository on PYTHONPATH. Uses a tiny random H3 model on the CPU."""
+
+import importlib
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+import torch.nn as nn
+
+from comfy.cli_args import args
+
+args.cpu = True  # before the other comfy imports, so no GPU is needed
+
+import comfy.ops
+from comfy.ldm.minimax.model import MiniMaxH3Model
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT.parent))
+T, H, W = 5, 8, 16
+
+
+def _module(name):
+    return importlib.import_module(f"{ROOT.name}.{name}")
+
+
+hg = _module("hourglass")
+
+
+def _make_tiny_h3_model(device: torch.device | str = "cpu", dtype: torch.dtype = torch.float32) -> MiniMaxH3Model:
+    torch.manual_seed(42)
+    m = MiniMaxH3Model(
+        hidden_size=192,
+        num_layers=2,
+        token_refiner_num_layers=1,
+        num_attention_heads=2,
+        attention_head_dim=96,  # >= rot_dim (96) required by inv_freq_len=16
+        ffn_hidden_size=256,
+        latents_dim=24,
+        audio_latents_dim=32,
+        patch_size=(1, 2, 2),
+        text_dim=64,
+        rope_inv_freq_len=16,
+        adaln_curve_grid=16,
+        dtype=dtype,
+        device=device,
+        operations=comfy.ops.disable_weight_init,
+    )
+    # Initialize weights deterministically so no uninitialized memory enters forward.
+    with torch.no_grad():
+        for name, p in m.named_parameters():
+            if "norm" in name:
+                p.fill_(1.0)
+            elif "bias" in name:
+                p.zero_()
+            else:
+                nn.init.normal_(p, std=0.02)
+        m.adaln_t_table.copy_(torch.randn_like(m.adaln_t_table) * 0.02)
+        m.rope.inv_freq.copy_(1.0 / (10000.0 ** (torch.arange(16, dtype=torch.float32, device=device) / 16.0)))
+    m.requires_grad_(False)
+    m.eval()
+    return m
+
+
+def _run(dm, first=None, last=0, x0=None, **kw):
+    torch.manual_seed(3)
+    x = [torch.randn(1, 24, T, H, W), torch.randn(1, 32, 2, 6)]
+    opts, lens = {}, []
+    if first is not None:
+        glass = hg.Hourglass(dm, first, last, **kw)
+        opts = {"patches_replace": {"dit": {("double_block", i): glass.block(i) for i in range(glass.begin, glass.stop + 1)}}}
+        if x0 is not None:
+            glass.detail.remember(x0, torch.zeros_like(x0), 0.9)
+    hooks = [b.register_forward_hook(lambda m, a, out: lens.append(out.shape[0])) for b in dm.blocks]
+    opts["sigmas"] = torch.tensor([0.8])
+    with torch.no_grad():
+        out = dm(x, torch.tensor([800.0]), torch.randn(1, 5, 64, generator=torch.manual_seed(1)), transformer_options=opts, minimax_payload={})
+    for h in hooks: h.remove()
+    return out, lens
+
+
+def test_middle_blocks_use_a_quarter_of_the_video_tokens():
+    dm = _make_tiny_h3_model(); n = len(dm.blocks)
+    native, full = _run(dm)
+    out, lens = _run(dm, 0, 0)
+    video = T * (H // 2) * (W // 2)
+    assert full == [full[0]] * n and lens[:-1] == [full[0] - video * 3 // 4] * (n - 1)
+    assert out[0].shape == native[0].shape and torch.isfinite(out[0]).all() and not torch.equal(out[0], native[0])
+
+
+def test_inactive_outside_its_sigma_range():
+    dm = _make_tiny_h3_model()
+    native, _ = _run(dm)
+    out, lens = _run(dm, 0, 0, start_sigma=0.5)
+    assert torch.equal(out[0], native[0]) and len(set(lens)) == 1
+
+
+def test_split_returns_the_detail_and_the_change():
+    dm = _make_tiny_h3_model()
+    glass = hg.Hourglass(dm, 0, 0)
+    from types import SimpleNamespace as NS
+    fine = torch.randn(4, 8); cells = torch.tensor([[2, 0, 3, 1]])
+    before = fine.mean(0, keepdim=True)
+    state = NS(fine=fine.clone(), before=before, index=[cells], va=1)
+    out = glass.split(state, torch.cat([torch.zeros(1, 8), before + 2.0]))
+    assert torch.allclose(out[1:], fine + 2.0)
+
+
+def test_full_detail_equals_native_and_partial_keeps_the_busy_cell():
+    dm = _make_tiny_h3_model(); video = T * (H // 2) * (W // 2)
+    native, full = _run(dm)
+    x0 = torch.zeros(1, 24, T, H, W); x0[..., :4, :4] = torch.randn(1, 24, T, 4, 4)
+    out, lens = _run(dm, 0, 0, x0=x0, detail_percent=100.0)
+    assert torch.allclose(out[0], native[0], atol=2e-4) and lens == full
+    _, lens = _run(dm, 0, 0, x0=x0, detail_percent=25.0)
+    cells = video // 4; kept = lens[0] - (full[0] - video) - cells
+    assert 0 < kept <= 3 * (round(cells * .25) + 1)
+
+
+def test_face_probe_scores_each_cell_the_same_in_any_plan_and_resets_on_a_new_run():
+    tokens = _module("tokens")
+    rows, cols, dim = 4, 6, 8
+    cells = T * (rows // 2) * (cols // 2)
+    coarse = tokens.merged_groups(T, rows * 2, cols * 2)
+    value = torch.randn(cells, dim)
+    fine = torch.empty(T * rows * cols, dim)
+    for part in range(4):
+        fine[coarse.index[0][:, part]] = value
+    probe = hg.FaceProbe(25, torch.randn(dim))
+    chosen = torch.zeros(cells, dtype=torch.bool); chosen[[1, 4, 7]] = True
+    scores = []
+    for mask in (chosen, ~chosen, chosen & False):
+        index = tokens.split_cells(coarse, mask).index
+        hidden = torch.cat([fine[i].mean(1) for i in index])
+        probe.read(hidden, index, rows, cols, 0.9)
+        scores.append(probe.score)
+    want = value @ probe.direction / value.square().mean(-1).sqrt()
+    for score in scores:
+        assert torch.allclose(score, want, atol=1e-5)
+    assert set(probe.cells(cells, 0.8).nonzero()[:, 0].tolist()) == set(want.topk(round(cells / 4)).indices.tolist())
+    assert probe.cells(cells, 1.0) is None
+
+
+def test_detail_memory_reproduces_the_native_step_and_counts_steps():
+    dm = _make_tiny_h3_model()
+    glass = hg.Hourglass(dm, 0, 0, memory=hg.DetailMemory(3))
+    patches = {("double_block", i): glass.block(i) for i in range(glass.begin, glass.stop + 1)}
+
+    def run(sigma):
+        torch.manual_seed(3)
+        x = [torch.randn(1, 24, T, H, W), torch.randn(1, 32, 2, 6)]
+        lens = []
+        hooks = [b.register_forward_hook(lambda m, a, out: lens.append(out.shape[0])) for b in dm.blocks]
+        with torch.no_grad():
+            out = dm(x, torch.tensor([800.0]), torch.randn(1, 5, 64, generator=torch.manual_seed(1)),
+                     transformer_options={"patches_replace": {"dit": patches}, "sigmas": torch.tensor([sigma])}, minimax_payload={})
+        for h in hooks: h.remove()
+        return out[0], lens[0]
+    native, full = _run(dm)
+    first, n = run(0.9)
+    assert n == full[0] and torch.allclose(first, native[0], atol=1e-5)
+    assert [run(s)[1] == full[0] for s in (0.8, 0.7, 0.6, 0.5)] == [False, False, True, False]
+    assert run(0.9)[1] == full[0]  # a new run starts native
+    merged = run(0.8)[0]
+    plain = _run(dm, 0, 0)[0][0]
+    assert (merged - native[0]).abs().mean() < (plain - native[0]).abs().mean()
+
+
+def test_stored_detail_has_zero_mean_in_every_cell():
+    memory = hg.DetailMemory(2); memory.is_native((), 0.9, 8)
+    cells = torch.tensor([[0, 1, 4, 5], [2, 3, 6, 7]])
+    memory.store((), torch.randn(8, 5), cells)
+    assert memory.fine(())[cells].mean(1).abs().max() < 1e-6
+
+
+def test_a_sized_key_equals_that_many_copies():
+    sized_attention = _module("sized_attention").sized_attention
+    q, k, v = torch.randn(1, 2, 5, 16), torch.randn(1, 2, 6, 16), torch.randn(1, 2, 6, 16)
+    size = torch.tensor([1, 1, 4, 4, 1, 4])
+    out = sized_attention(q, k, v, size.float().log())
+    copies = torch.nn.functional.scaled_dot_product_attention(q, k.repeat_interleave(size, 2), v.repeat_interleave(size, 2))
+    assert torch.allclose(out, copies, atol=1e-5)
+
+
+@pytest.mark.parametrize("bias,light", [(1.0, 0), (0.0, 1), (1.0, 1)])
+def test_size_bias_and_light_blocks_run_and_change_the_result(bias, light):
+    dm = _make_tiny_h3_model()
+    glass = hg.Hourglass(dm, 0, 1, size_bias=bias, light=light)
+    patches = {("double_block", i): glass.block(i) for i in range(glass.begin, glass.stop + 1)}
+    patches |= {("double_block", i): glass.light_block(i) for i in range(glass.stop + 1, glass.stop + 1 + light)}
+
+    def run(patches):
+        torch.manual_seed(3)
+        x = [torch.randn(1, 24, T, H, W), torch.randn(1, 32, 2, 6)]
+        with torch.no_grad():
+            return dm(x, torch.tensor([800.0]), torch.randn(1, 5, 64, generator=torch.manual_seed(1)),
+                      transformer_options={"patches_replace": {"dit": patches}, "sigmas": torch.tensor([0.8])}, minimax_payload={})[0]
+    plain = hg.Hourglass(dm, 0, 1)
+    out, base = run(patches), run({("double_block", i): plain.block(i) for i in range(plain.begin, plain.stop + 1)})
+    assert out.shape == base.shape and out.isfinite().all() and not torch.equal(out, base)
+    assert glass.cells is None and glass.state is None
+
+
+def test_a_size_that_is_not_a_multiple_of_64_gives_a_clear_error():
+    with pytest.raises(ValueError, match="multiples of 64"):
+        _module("tokens").merged_groups(2, 34, 60)
+
+
+def test_every_input_has_a_tooltip_and_the_node_refuses_other_models():
+    node = _module("nodes").MiniMaxH3TokenHourglass
+    for group in node.INPUT_TYPES().values():
+        for name, spec in group.items():
+            assert len(spec[1]["tooltip"]) > 20, name
+
+    class Other:
+        def get_model_object(self, name):
+            return nn.Linear(1, 1)
+
+    with pytest.raises(ValueError, match="MiniMax-H3"):
+        node().patch(Other(), 4, 16, 1.0, 0.0, False)
