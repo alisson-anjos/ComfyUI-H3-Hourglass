@@ -1,10 +1,12 @@
 # How the Token Hourglass works
 
-This document explains the method in detail: what is slow in MiniMax-H3, what the node changes, why it works without training, what fails, and what we want to try next. Statements marked **measured** come from our own tests on an RTX 5090. Ideas that we have not tested are marked **untested**.
+This document explains the method in detail: what is slow in MiniMax-H3, what the node changes, why it works without training, and what fails. Statements marked **measured** come from our own tests on an RTX 5090.
+
+"2K" is in quotes because it describes the frame size, 2048x1152, and not the definition: fine detail comes out softer than with native H3 at the same size.
 
 ## Contents
 
-1. [Why 2K video is slow](#1-why-2k-video-is-slow)
+1. [Why "2K" video is slow](#1-why-2k-video-is-slow)
 2. [The idea](#2-the-idea)
 3. [One step, in detail](#3-one-step-in-detail)
 4. [Why the outer blocks stay native](#4-why-the-outer-blocks-stay-native)
@@ -13,10 +15,9 @@ This document explains the method in detail: what is slow in MiniMax-H3, what th
 7. [What fails, and why](#7-what-fails-and-why)
 8. [Experimental options](#8-experimental-options)
 9. [Comparison with Token Merging (ToMe)](#9-comparison-with-token-merging-tome)
-10. [Ideas to try](#10-ideas-to-try)
-11. [Code map](#11-code-map)
+10. [Code map](#10-code-map)
 
-## 1. Why 2K video is slow
+## 1. Why "2K" video is slow
 
 MiniMax-H3 does not work on pixels. A VAE first turns the video into a smaller *latent* video, 16 times smaller in width and height. The transformer then cuts each latent frame into patches of 2x2 latent pixels. Each patch becomes one **token**, so one token covers **32x32 pixels**.
 
@@ -90,7 +91,7 @@ Blocks 34 to 49 receive the full number of tokens, with the fine detail of block
 
 ## 4. Why the outer blocks stay native
 
-**Measured**, with short 2K clips:
+**Measured**, with short 2048x1152 clips:
 
 | Configuration | Result |
 |---|---|
@@ -151,6 +152,7 @@ Each row is a single run.
 
 | Weak point | Likely reason |
 |---|---|
+| Softer fine detail | The middle blocks see one average instead of four tokens, and 16 blocks do not fully rebuild what was lost. |
 | Faces around 30 px | They are about one *native* token wide, so even protected cells have little to work with. |
 | People moving fast | Their position changes between latent frames, so the middle blocks must connect small details over a distance, with coarser tokens. |
 | Small text | Letters are smaller than a merged token, and text is not protected by the face probe. |
@@ -162,10 +164,10 @@ These reasons are our interpretation. The weak points themselves are what we saw
 
 ## 8. Experimental options
 
-These are off by default. They exist for people who want to explore.
+These are off by default.
 
 - **`keep_norm`**: the mean of four different vectors is shorter than the vectors themselves. This option scales the merged token back to their average length.
-- **`size_bias`**: in attention, one merged token counts as one, although it stands for four. This adds `size_bias x log(4)` to its attention score, so with 1 it counts exactly like four copies. It is the "proportional attention" of ToMe. It switches to PyTorch attention, which can be slower.
+- **`size_bias`**: in attention, one merged token counts as one, although it stands for four. This adds `size_bias x log(4)` to its attention score, so with 1 it counts exactly like four copies. It is the "proportional attention" of [ToMe](https://arxiv.org/abs/2210.09461). In our test on three clips it did not bring the result closer to native H3. It switches to PyTorch attention, which can be slower.
 - **`light_blocks`**: in the first blocks after the split, every native token is updated, but it reads only one token of each merged cell. Which one changes from block to block.
 - **`native_every`**: runs every n-th step fully native, and stores what the middle blocks added to each token beyond the mean of its cell. The merged steps reuse that detail. It needs neighbouring steps to be similar, so it suits 15 steps or more with a deterministic sampler. LCM adds new noise in every step, which breaks that assumption.
 
@@ -184,28 +186,7 @@ These are off by default. They exist for people who want to explore.
 
 Merging once avoids comparing tokens in every block, and the MLP gets faster too. The price is that a merged cell stays merged for 30 blocks, even when its four tokens are very different.
 
-What their experiments suggest for this project:
-
-- **A regular grid is not ideal.** Choosing the kept token at random inside each 2x2 region gave better images than a fixed one.
-- **Merge more in the early steps.** They found a small gain from merging more at the start of sampling and less at the end. For us, that could mean more protected cells in the last steps.
-- **Self-attention is the best place to merge.** Leaving the MLP on all tokens gave them better quality for nearly the same speed. In H3 the balance between attention and MLP is different, so this has to be measured.
-
-Their numbers are for 512x512 images with Stable Diffusion 1.5, and may not carry over to H3.
-
-## 10. Ideas to try
-
-All **untested** in this node:
-
-1. **Protect by similarity.** Keep native the cells whose four tokens differ the most, and combine that with the face score.
-2. **Protect moving people.** Give a higher score to cells whose content changes between latent frames.
-3. **More protection in the last steps,** and less in the first ones, at the same total cost.
-4. **Move the grid.** Shift the 2x2 cells by one token on alternate steps, so that the same borders are not always merged.
-5. **Keep the MLP native** and merge only for the attention.
-6. **A text probe,** made like the face probe.
-
-If you try one of these, please open an issue or a pull request, also when it does not work.
-
-## 11. Code map
+## 10. Code map
 
 | File | Contents |
 |---|---|

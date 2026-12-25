@@ -1,6 +1,6 @@
 # ComfyUI-H3-Hourglass
 
-**Faster MiniMax-H3 video at 2K, with no training and no extra model.**
+**Faster MiniMax-H3 video at "2K", with no training and no extra model.**
 
 A single ComfyUI node that makes the middle of MiniMax-H3 work on fewer, larger tokens, while the start and the end keep the normal ones. Small faces are detected inside the model and stay at full token resolution.
 
@@ -16,7 +16,9 @@ A single ComfyUI node that makes the middle of MiniMax-H3 work on fewer, larger 
 
 These are sampling times. Text encoding, model loading and VAE decoding are not included and do not get faster. Each row is one run.
 
-> **Experimental: a trade-off, not a free win.** This is an approach we are still working on. It is weaker than native H3 on very small faces (around 30 px), fast motion and small text. If quality matters more than time, turn the node off.
+> **Why "2K" in quotes?** The video file is 2048x1152, but the picture does not have the same definition as native H3 at that size. Most of the network works on larger tokens, so fine detail comes out softer.
+
+> **Experimental: a trade-off, not a free win.** It is weaker than native H3 on very small faces (around 30 px), fast motion and small text. If quality matters more than time, turn the node off.
 
 ## Install
 
@@ -72,7 +74,7 @@ Load model -> Sigma shift -> Attention -> LoRAs -> Token Hourglass -> Guider -> 
 
 ## How it works
 
-MiniMax-H3 has 50 transformer blocks. Normally all of them process one token for every 32x32 pixels of each latent frame. At 2K that is a lot of tokens, and attention gets expensive quickly as the number grows.
+MiniMax-H3 has 50 transformer blocks. Normally all of them process one token for every 32x32 pixels of each latent frame. At 2048x1152 that is a lot of tokens, and attention gets expensive quickly as the number grows.
 
 The Hourglass changes only the middle:
 
@@ -94,7 +96,7 @@ Three details make it work on a model that was never trained for it:
 2. **Positions stay correct.** H3 gives each token its own rotary position. A merged token gets the average position of the four it replaces, so both sizes can share one sequence.
 3. **Faces are protected.** A face smaller than about 80 px covers little more than one merged token, and it deforms. H3 already "knows" where it is drawing faces, so a small linear probe (22 KB, included) reads that from block 28. In the next step, the 20% of the picture most likely to hold faces keeps its native tokens.
 
-**Full explanation:** [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) covers every stage, the token counts, what fails and why, the comparison with Token Merging, and ideas to try.
+**Full explanation:** [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) covers every stage, the token counts, what fails and why, and the comparison with Token Merging.
 
 ## Node reference
 
@@ -120,6 +122,7 @@ Experimental, off by default:
 
 ## Known limits
 
+- Fine detail is softer than native H3 at the same frame size.
 - Faces around 30 px, fast motion and small text come out worse than with native H3.
 - The result is **not the same video** as native H3 with the same seed. The scene and camera stay similar, but people, objects and details change, as the demo shows.
 - A second pass over a finished video did not work well in our test: background faces and sign text changed.
@@ -135,14 +138,6 @@ Experimental, off by default:
 | Deformed small faces | Raise `face_percent` or `last_blocks`, or move the camera closer in the prompt. |
 | "does not support a denoise mask" | Remove the video mask, or turn the node off. |
 
-## What we want to improve
-
-- Faces of people who move fast, and faces around 30 px.
-- Small text.
-- Choosing which areas stay native in a smarter way than a fixed percentage.
-
-**Want to help?** Tests, ideas and pull requests are welcome, and bad results are useful too. Please include the resolution, number of frames, steps and GPU.
-
 ## Tests
 
 They use a tiny random H3 model on the CPU:
@@ -152,19 +147,12 @@ cd tests
 PYTHONPATH=/path/to/ComfyUI python -m pytest --import-mode=importlib test_hourglass.py
 ```
 
-## Credits and related work
+## References
 
-Created by [Alisson Anjos](https://github.com/alisson-anjos), with Claude (Anthropic) as a coding and research assistant.
-
-What this project contributes is the training-free version for MiniMax-H3: which blocks to merge, copying back only the change, and face protection read from the model itself. It builds on known ideas:
-
-- [Hourglass Diffusion Transformers](https://arxiv.org/abs/2401.11605) (Crowson et al.): the hourglass shape, in a model trained that way.
-- [Token Merging for Fast Stable Diffusion](https://arxiv.org/abs/2303.17604) (Bolya and Hoffman): merging tokens in a trained diffusion model without retraining it.
-- [AsymRnR](https://arxiv.org/abs/2412.11706) (Sun et al.): training-free token reduction for video diffusion transformers.
+- [Token Merging: Your ViT But Faster](https://arxiv.org/abs/2210.09461) (Bolya et al.): the optional `size_bias` input is their proportional attention.
+- [Token Merging for Fast Stable Diffusion](https://arxiv.org/abs/2303.17604) (Bolya and Hoffman): earlier work on merging tokens in a trained diffusion model without retraining it.
 
 MiniMax-H3 is made by MiniMax. The turbo LoRA used in the tests is made by Pika. Neither is included here, and each has its own license.
-
-If you use this in your own project or nodes, a link back is appreciated.
 
 ## License
 

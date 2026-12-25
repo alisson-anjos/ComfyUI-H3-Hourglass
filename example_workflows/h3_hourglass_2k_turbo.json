@@ -2083,7 +2083,7 @@
    "outputs": [],
    "properties": {},
    "widgets_values": [
-    "## MiniMax-H3 Token Hourglass, 2K turbo\n\n1. Select your model files in the four loaders and the turbo LoRA. They come from Comfy-Org/MiniMax-H3 on Hugging Face.\n2. Write the prompt. Keep width and height as multiples of 64.\n3. Length is 17n + 5 frames: 39 = 1.6 s, 124 = 5 s, 243 = 10 s.\n\n**Faces:** face_percent 20 protects small faces. Use 0 when there are no people.\n**Compare with native H3:** select the Token Hourglass node and press Ctrl+B to bypass it, with the seed set to fixed."
+    "## MiniMax-H3 Token Hourglass, 2048x1152 turbo\n\n1. Select your model files in the four loaders and the turbo LoRA. They come from Comfy-Org/MiniMax-H3 on Hugging Face.\n2. Write the prompt. Keep width and height as multiples of 64.\n3. Length is 17n + 5 frames: 39 = 1.6 s, 124 = 5 s, 243 = 10 s.\n\n**Faces:** face_percent 20 protects small faces. Use 0 when there are no people.\n**Compare with native H3:** select the Token Hourglass node and press Ctrl+B to bypass it, with the seed set to fixed."
    ],
    "title": "Read me",
    "color": "#432",
