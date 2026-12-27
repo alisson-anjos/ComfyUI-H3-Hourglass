@@ -112,15 +112,19 @@ class Hourglass:
         rows, cols = height // 2, width // 2
         if vb - va != steps * rows * cols:
             return None
-        if torch.is_tensor(args["mod_segments"][-1][2]):
-            raise ValueError("Token hourglass does not support a denoise mask on the video.")
         groups = merged_groups(steps, height, width)
+        mask_rows = args["mod_segments"][-1][2]
+        mask_rows = mask_rows if torch.is_tensor(mask_rows) else None  # per-token rows of a denoise mask
         sigma = float(sigmas.flatten()[0]) if sigmas is not None else 0.0
         key = tuple(options.get("cond_or_uncond", ()))
         if self.memory is not None and self.memory.is_native(key, sigma, vb - va):
             return SimpleNamespace(native=True, fine=h[va:vb].clone(), va=va, key=key, cells=groups.index[0].to(h.device),
                                    rows=rows, cols=cols, sigma=sigma)
         keep = torch.zeros(groups.index[0].shape[0], dtype=torch.bool)
+        if mask_rows is not None:
+            # a cell whose four tokens run at different mask strengths stays native
+            cells = mask_rows[groups.index[0].to(mask_rows.device)]
+            keep |= (cells != cells[:, :1]).any(1).cpu()
         if self.detail is not None:
             x0 = self.detail.current((1, 24, steps, height, width), sigma)
             if x0 is not None:
@@ -151,6 +155,8 @@ class Hourglass:
                 torch.full((cells.shape[0],), self.size_bias * math.log(cells.shape[1]), device=h.device) for cells in index]))
         self.cells = (index, va) if self.light else None
         a, _, row = args["mod_segments"][-1]
+        if mask_rows is not None:
+            row = torch.cat([mask_rows[cells[:, 0].to(mask_rows.device)] for cells in index])
         return SimpleNamespace(
             native=False, key=key, attention=attention, fine=fine.clone(), before=before, index=index, va=va, rows=rows, cols=cols, sigma=sigma, h=torch.cat([h[:va], before]),
             mod_segments=[*args["mod_segments"][:-1], (a, a + before.shape[0], row)],
