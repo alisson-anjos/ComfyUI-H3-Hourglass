@@ -83,7 +83,7 @@ The first step uses the full budget even without a previous face map, so it can 
 Hierarchical mode trades up to half of the native cell slots for three times as many cells
 split into two pairs each. It chooses the pairing with the largest summed cosine similarity
 and reserves native slots for faces first. Both modes use the same video token count at a given budget.
-Full-model speed and visual quality have not been benchmarked for these modes.
+See [adaptive run timings and limitations](docs/HOW_IT_WORKS.md#adaptive-run-timings). Individual controls still need separate quality tests.
 
 ### Experimental audio and motion controls
 

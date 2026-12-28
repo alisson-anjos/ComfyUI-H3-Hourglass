@@ -54,6 +54,8 @@ In patch notation (latent frames x height x width) the native token is `1x2x2` a
 
 ## 3. One step, in detail
 
+Sections 3–6 describe the default workflow. [Section 8](#8-experimental-options) explains how the optional controls change the merge and attention.
+
 ### 3.1 Merge, before block 4
 
 Video tokens are grouped in cells of 2x2 neighbours in the same latent frame. Every cell becomes one token, the **mean** of its four:
@@ -119,8 +121,8 @@ This is a *linear probe*: a single vector and no neural network, so its cost is 
 
 ### What to know about it
 
-- The first step has no protection, because there is no previous step to read.
-- It selects a fixed **share** of the picture, not a number of faces. With 20% and no faces in the scene, it still protects the 20% that look most like one. Use 0 there and save the time.
+- The first step has no face scores, because there is no previous step to read.
+- It selects a fixed **share** of the picture, not a number of faces. With 20% and no faces in the scene, it still protects the 20% that look most like one. Setting it to 0 frees the budget for other regions in adaptive mode. In the default mode it reduces the token count.
 - With many faces, 20% may not be enough.
 - Choosing cells by visual detail instead (`detail_percent`) failed on crowds: busy backgrounds took the places that faces needed.
 
@@ -131,7 +133,7 @@ For 2048x1152 and 124 frames, in the middle blocks:
 | | Video tokens | Share |
 |---|---|---|
 | Native | 85,248 | 100% |
-| Hourglass, `face_percent` 0 (and the first step of any run) | 21,312 | 25% |
+| Hourglass, `face_percent` 0 (and the first step with adaptive merging off) | 21,312 | 25% |
 | Hourglass, `face_percent` 20 | about 34,100 | 40% |
 
 With 20% protection the count is `0.8 x 25% + 0.2 x 100% = 40%`, so the middle blocks work on 2.5x fewer video tokens.
@@ -147,6 +149,23 @@ The middle is 30 of the 50 blocks. Even if it cost nothing, the other 20 would s
 | Mirror, 39 frames | 26.8 s | 15.8 s | 1.70x |
 
 Each row is a single run.
+
+### Adaptive run timings
+
+Each row compares two 124-frame clips at 2048×1152 and 24 fps. The IDs list Hourglass first. Times were reported for individual runs. The timing boundaries, warm-up state and offloading were not recorded. Keep these results separate from the sampling-only measurements above.
+
+| Clip IDs | H3 checkpoint | Face share | Audio blocks | Motion / smoothing | Native | Hourglass | Ratio |
+|---|---|---:|---:|---|---:|---:|---:|
+| 07 / 08 | Ref2VA | 10% | 0 | 0 / 0 | 229 s | 120 s | 1.91× |
+| 11 / 12 | FL2VA | 10% | 2 | 0.2 / 0.3 | 636 s | 231 s | 2.75× |
+| 13 / 15 | FL2VA | 10% | 2 | 0.2 / 0.3 | 363 s | 170 s | 2.14× |
+| 17 / 16 | FL2VA | 20% | 2 | 0.2 / 0.3 | 196 s | 158 s | 1.24× |
+
+The embedded graphs use seed 42, LCM, six manual sigma intervals and the Pika Ref2VA LoRA at strength 1. The sampler reads ManualSigmas even where a separate scheduler lists 20 steps. FL2VA identifies the checkpoint. These graphs use text prompts without first or last image inputs. All four Hourglass runs use 4 initial and 16 final native blocks, a 20% adaptive budget and hierarchical merging.
+
+**Repeat the 2.75× result before drawing conclusions.** It exceeds the simple 2.5× equal-cost block estimate above. The timings alone cannot explain the difference. For a controlled comparison, warm up both paths, alternate the order, repeat each at least three times and report median sampling time and peak VRAM. Keep the prompt, seed, model, attention backend and schedule fixed within each pair.
+
+These pairs change several controls together. They cannot establish an audio or motion improvement from any single control. Check for similar-looking faces in crowds, sliding feet, changed voices and loss of high-frequency detail. Compare the same action at normal speed and frame by frame.
 
 ## 7. What fails, and why
 
@@ -171,20 +190,51 @@ These are off by default.
 - **`light_blocks`**: in the first blocks after the split, every native token is updated, but it reads only one token of each merged cell. Which one changes from block to block.
 - **`native_every`**: runs every n-th step fully native, and stores what the middle blocks added to each token beyond the mean of its cell. The merged steps reuse that detail. It needs neighbouring steps to be similar, so it suits 15 steps or more with a deterministic sampler. LCM adds new noise in every step, which breaks that assumption.
 
+### Adaptive Token Merging
+
+Set `adaptive_percent` above zero to rank cells across the whole clip. At the merge boundary, normalize the four hidden vectors in each 2×2 cell and compute their six pairwise cosine similarities. The spatial score is one minus their mean. A high score signals that pooling may discard detail. Only local comparisons are needed.
+
+For N cells and a budget of p percent, K = round(N × p / 100). The merged sequence contains N + 3K video tokens. For 21,312 cells at 20%, this gives 34,098 tokens even on the first step. Selection uses a fixed count, so even a complex shot must fit that budget.
+
+Cells flagged by both the face and detail maps rank first, followed by face only, detail only, then all remaining cells. The score breaks ties within each tier. With `face_percent` equal to the budget, face candidates can occupy every native slot once the probe has run. Try 10% faces with a 20% budget to leave room for other regions. Setting the budget to zero restores the original union of face and detail masks.
+
+### Hierarchical merging (4/2/1)
+
+With `hierarchical` enabled, a cell can keep four native tokens, form two pairs or collapse into one mean. For each intermediate cell, the algorithm evaluates horizontal, vertical and diagonal pairings and selects the largest sum of within-pair cosines. Each pair gets its own mean position and shared update.
+
+For example, ten cells at 20% normally yield two native cells and eight fully merged cells, or 16 tokens. Trading one native slot for three paired cells gives one native, three paired and six fully merged cells, still 16 tokens. The algorithm trades at most half the native slots and reserves face slots first. Pairing can change between frames.
+
+### Preserve Audio
+
+`preserve_audio` counts transition blocks at the beginning of the compressed range. With 4 initial blocks, 16 final blocks and a value of 2, blocks 4–5 retain native hidden states and positions. The ordinary merge moves to block 6 and runs through block 33.
+
+In each transition block, audio, text and reference queries read every key and value. Video queries read the entire prefix and one visual representative per 2×2 cell. The representative rotates between blocks. Projections and feed-forward layers still process all tokens, increasing compute and memory relative to the ordinary merge.
+
+Audio remains coupled to the evolving video. Later merged blocks can still change its timing or timbre. To isolate the effect, compare 4 initial blocks plus 2 transition blocks against both 4 and 6 initial blocks with transitions off. Listen for consonants and check lip sync. The control does not generate a separate soundtrack.
+
+### Temporal Protection and Temporal Consistency
+
+Both controls require adaptive merging and keep its token count fixed.
+
+- `temporal_protection` uses the previous denoising step’s clean latent estimate. It averages absolute changes across channels and each 4×4 latent patch, takes the larger change to either adjacent latent frame and normalizes by the clip maximum. A value of 0.2 blends 20% motion with 80% spatial score when motion is available. The first step has no previous estimate. Camera movement and lighting changes can also attract the budget.
+- `temporal_consistency` blends the resulting score with its local temporal mean at the same spatial location. At 0.3 the mean contributes 30%. The window spans the current latent frame and its available immediate neighbors. This smooths priorities without tracking a moving person or locking the merge pattern.
+
+Start with both controls off. Test motion alone, smoothing alone and then both on the same walking shot. Watch whether a planted foot stays fixed relative to the pavement.
+
 ## 9. Comparison with Token Merging (ToMe)
 
 [Token Merging for Fast Stable Diffusion](https://arxiv.org/abs/2303.17604) showed in 2023 that a trained diffusion model can run on merged tokens without retraining. The Hourglass shares that principle, and differs in how it is done:
 
 | | ToMe for Stable Diffusion | Token Hourglass |
 |---|---|---|
-| Which tokens merge | the most similar ones, found in each block | fixed 2x2 neighbours |
-| When it splits again | after each module of each block | once, after 30 blocks |
+| Which tokens merge | the most similar ones, found in each block | local 2×2 cells with optional cosine ranking and pairing |
+| When it splits again | after each module of each block | once, after the merged range |
 | How it splits | copies the merged result to every token | adds only the change; each token keeps its detail |
 | Which parts run on fewer tokens | self-attention only (their best setting) | whole blocks, attention and MLP |
-| What is protected | nothing specific | areas where the model is drawing a face |
+| What is protected | nothing specific | face candidates and optionally detailed or changing regions |
 | Model | U-Net, images | transformer, video |
 
-Merging once avoids comparing tokens in every block, and the MLP gets faster too. The price is that a merged cell stays merged for 30 blocks, even when its four tokens are very different.
+Merging once avoids comparing tokens in every block, and the MLP gets faster too. The price is that a merged cell stays merged throughout the selected range, even when its four tokens are very different.
 
 ## 10. Code map
 
@@ -193,7 +243,7 @@ Merging once avoids comparing tokens in every block, and the MLP gets faster too
 | [`nodes.py`](../nodes.py) | the ComfyUI node, its inputs and tooltips |
 | [`hourglass.py`](../hourglass.py) | merge, split, face probe and native-step memory |
 | [`tokens.py`](../tokens.py) | how tokens are grouped, and which cells stay native |
-| [`sized_attention.py`](../sized_attention.py) | attention for `size_bias` and `light_blocks` |
+| [`sized_attention.py`](../sized_attention.py) | attention for `preserve_audio`, `size_bias` and `light_blocks` |
 | [`face_probe.safetensors`](../face_probe.safetensors) | the face direction for block 28 |
 | [`tests/test_hourglass.py`](../tests/test_hourglass.py) | tests on a tiny random H3 model |
 

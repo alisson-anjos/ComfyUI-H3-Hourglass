@@ -1,6 +1,6 @@
 {
  "id": "3e689375-df62-44d3-8857-381f889dc1f8",
- "revision": 0,
+ "revision": 1,
  "last_node_id": 20,
  "last_link_id": 21,
  "nodes": [
@@ -681,7 +681,7 @@
    ],
    "size": [
     400,
-    340
+    500
    ],
    "flags": {},
    "order": 11,
@@ -824,6 +824,142 @@
       "name": "face_percent"
      },
      "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "native_every",
+     "locked": null,
+     "name": "native_every",
+     "nameLocked": null,
+     "removable": null,
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "native_every"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "size_bias",
+     "locked": null,
+     "name": "size_bias",
+     "nameLocked": null,
+     "removable": null,
+     "shape": 7,
+     "type": "FLOAT",
+     "widget": {
+      "name": "size_bias"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "light_blocks",
+     "locked": null,
+     "name": "light_blocks",
+     "nameLocked": null,
+     "removable": null,
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "light_blocks"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "adaptive_percent",
+     "locked": null,
+     "name": "adaptive_percent",
+     "nameLocked": null,
+     "removable": null,
+     "shape": 7,
+     "type": "FLOAT",
+     "widget": {
+      "name": "adaptive_percent"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "hierarchical",
+     "locked": null,
+     "name": "hierarchical",
+     "nameLocked": null,
+     "removable": null,
+     "shape": 7,
+     "type": "BOOLEAN",
+     "widget": {
+      "name": "hierarchical"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "preserve_audio",
+     "locked": null,
+     "name": "preserve_audio",
+     "nameLocked": null,
+     "removable": null,
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "preserve_audio"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "temporal_protection",
+     "locked": null,
+     "name": "temporal_protection",
+     "nameLocked": null,
+     "removable": null,
+     "shape": 7,
+     "type": "FLOAT",
+     "widget": {
+      "name": "temporal_protection"
+     },
+     "link": null
+    },
+    {
+     "color_off": null,
+     "color_on": null,
+     "dir": null,
+     "label": null,
+     "localized_name": "temporal_consistency",
+     "locked": null,
+     "name": "temporal_consistency",
+     "nameLocked": null,
+     "removable": null,
+     "shape": 7,
+     "type": "FLOAT",
+     "widget": {
+      "name": "temporal_consistency"
+     },
+     "link": null
     }
    ],
    "outputs": [
@@ -853,20 +989,33 @@
     1.0,
     0.0,
     false,
+    0.0,
+    20.0,
     0,
-    20,
+    0.0,
     0,
+    0.0,
+    false,
     0,
-    0
+    0.0,
+    0.0
    ],
    "widgets_values_named": {
     "first_blocks": 4,
     "last_blocks": 16,
-    "start_sigma": 1,
-    "end_sigma": 0,
+    "start_sigma": 1.0,
+    "end_sigma": 0.0,
     "keep_norm": false,
-    "detail_percent": 0,
-    "face_percent": 20
+    "detail_percent": 0.0,
+    "face_percent": 20.0,
+    "native_every": 0,
+    "size_bias": 0.0,
+    "light_blocks": 0,
+    "adaptive_percent": 0.0,
+    "hierarchical": false,
+    "preserve_audio": 0,
+    "temporal_protection": 0.0,
+    "temporal_consistency": 0.0
    }
   },
   {
@@ -1198,7 +1347,7 @@
    "type": "ManualSigmas",
    "pos": [
     860,
-    400
+    560
    ],
    "size": [
     400,
@@ -2070,7 +2219,7 @@
    "type": "MarkdownNote",
    "pos": [
     860,
-    570
+    730
    ],
    "size": [
     400,
