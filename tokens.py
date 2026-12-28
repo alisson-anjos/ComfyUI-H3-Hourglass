@@ -82,11 +82,12 @@ class DetailMap:
 
 def adaptive_groups(groups: Groups, fine: Tensor, percent: float, faces: Tensor | None = None,
                     detail: Tensor | None = None, hierarchical: bool = False, steps: int = 1,
-                    consistency: float = 0.0, x0: Tensor | None = None, protection: float = 0.0) -> Groups:
+                    consistency: float = 0.0, x0: Tensor | None = None, protection: float = 0.0,
+                    monitor: Tensor | None = None) -> Groups:
     """Spend three extra tokens per budgeted cell, or trade one such cell for three pairs of pairs."""
     cells = groups.index[0]
     count = round(len(cells) * percent / 100)
-    if count == 0 or count == len(cells):
+    if count == 0 or (count == len(cells) and monitor is None):
         return split_cells(groups, torch.full((len(cells),), count > 0, dtype=torch.bool))
 
     # Chunk the gather and fp32 normalization to bound temporary memory on long videos.
@@ -116,9 +117,15 @@ def adaptive_groups(groups: Groups, fine: Tensor, percent: float, faces: Tensor 
         priority += 2 * faces
     if detail is not None:
         priority += detail
+    if monitor is not None:
+        # Stable sorting keeps all probes first and in raster order.
+        risk[monitor] = 0
+        priority[monitor] = 5
     order = (risk + 3 * priority).argsort(descending=True, stable=True)
     # Reserve native cells for faces before converting any remaining budget to pairs.
     reserved = int(faces.sum()) if faces is not None else 0
+    if monitor is not None:
+        reserved = int((monitor | faces).sum()) if faces is not None else int(monitor.sum())
     trades = min(count // 2, max(0, count - reserved), (len(cells) - count) // 2) if hierarchical else 0
     native = count - trades
     end = native + 3 * trades

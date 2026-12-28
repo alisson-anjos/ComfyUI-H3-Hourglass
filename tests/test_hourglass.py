@@ -1,6 +1,8 @@
 """Run with ComfyUI and the parent folder of this repository on PYTHONPATH. Uses a tiny random H3 model on the CPU."""
 
+import base64
 import importlib
+import json
 import sys
 from pathlib import Path
 
@@ -27,11 +29,11 @@ def _module(name):
 hg = _module("hourglass")
 
 
-def _make_tiny_h3_model(device: torch.device | str = "cpu", dtype: torch.dtype = torch.float32) -> MiniMaxH3Model:
+def _make_tiny_h3_model(device: torch.device | str = "cpu", dtype: torch.dtype = torch.float32, layers=2) -> MiniMaxH3Model:
     torch.manual_seed(42)
     m = MiniMaxH3Model(
         hidden_size=192,
-        num_layers=2,
+        num_layers=layers,
         token_refiner_num_layers=1,
         num_attention_heads=2,
         attention_head_dim=96,  # >= rot_dim (96) required by inv_freq_len=16
@@ -208,7 +210,10 @@ def test_a_size_that_is_not_a_multiple_of_64_gives_a_clear_error():
 
 def test_every_input_has_a_tooltip_and_the_node_refuses_other_models():
     node = _module("nodes").MiniMaxH3TokenHourglass
-    for group in node.INPUT_TYPES().values():
+    schema = node.INPUT_TYPES()
+    assert schema["hidden"]["unique_id"] == "UNIQUE_ID"
+    assert schema["optional"]["live_metrics"][1]["default"] is False
+    for group in (schema["required"], schema["optional"]):
         for name, spec in group.items():
             assert len(spec[1]["tooltip"]) > 20, name
 
@@ -277,3 +282,153 @@ def test_motion_budget():
     x0[:, :, 1:, :, 4:] = 1
     plan = tok.adaptive_groups(g, torch.ones(24, 4), 33, steps=3, x0=x0, protection=.3)
     assert torch.equal(plan.index[0].flatten(), g.index[0][[1, 3]].flatten())
+
+
+def test_dynamic_response_and_limit():
+    plan = hg.DynamicPlan(40, 5, 20, 5, 4, 10, 40, .5, 2, .8)
+    x = torch.randn(plan.rows, 8)
+    plan.previous = plan.sample(x)
+    assert plan.check(x + 1, 3) and plan.percent == 10
+    assert plan.check(-x, 7) and plan.percent == 40
+    assert not plan.check(-x, 11) and plan.percent == 40
+    assert plan.changes == 2
+
+
+def test_dynamic_full_budget_keeps_monitor_order():
+    tok = _module("tokens")
+    g = tok.merged_groups(T, H, W)
+    mask = torch.arange(40) % 7 == 4
+    for budget in (20, 40, 100):
+        p = tok.adaptive_groups(g, torch.randn(160, 8), budget, torch.ones(40, dtype=torch.bool),
+                                hierarchical=True, monitor=mask)
+        assert torch.equal(p.index[0][:4*mask.sum()].flatten(), g.index[0][mask].flatten())
+        assert sum(len(part) for part in p.index) == 40 + 3 * round(.4 * budget)
+
+
+def test_dynamic_h3_transition_and_remerge(monkeypatch):
+    dm = _make_tiny_h3_model(layers=9)
+    budgets = iter([40., 10., 100.])
+
+    def change(plan, h, block):
+        plan.percent = next(budgets)
+        return True
+
+    monkeypatch.setattr(hg.DynamicPlan, "check", change)
+    _, full = _run(dm)
+    out, lens = _run(dm, 0, dynamic=True, check_interval=2, hierarchical=True, preserve_audio=1,
+                     faces=hg.FaceProbe(10, torch.randn(192)), temporal_protection=.2,
+                     temporal_consistency=.3, x0=torch.randn(1, 24, T, H, W), size_bias=1.)
+    assert lens == [full[0] - n for n in (0, 96, 96, 72, 72, 108, 108, 0, 0)]
+    assert all(y.isfinite().all() for y in out)
+
+
+def test_dynamic_h3_sigma_and_budget():
+    dm = _make_tiny_h3_model(layers=8)
+    native, _ = _run(dm)
+    bypass, _ = _run(dm, 0, dynamic=True, end_sigma=.9)
+    torch.testing.assert_close(native[0], bypass[0])
+    out, lens = _run(dm, 0, dynamic=True, check_interval=2, max_transitions=1)
+    assert len(set(lens)) <= 2 and all(y.isfinite().all() for y in out)
+    with pytest.raises(ValueError, match="monitor_percent"):
+        hg.Hourglass(dm, 0, 1, dynamic=True, monitor_percent=15, min_preserve=10)
+
+
+def test_early_exit_matches_static_without_trigger():
+    dm = _make_tiny_h3_model(layers=10)
+    kw = dict(adaptive_percent=20, hierarchical=True, preserve_audio=2, check_interval=2)
+    base, lens = _run(dm, 1, 1, **kw)
+    out, sizes = _run(dm, 1, 1, **kw, dynamic=True, early_exit=True, exit_threshold=10.)
+    assert sizes == lens
+    for a, b in zip(base, out):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)
+
+
+def test_early_exit_matches_short_static_and_keeps_face_probe(monkeypatch):
+    dm = _make_tiny_h3_model(layers=12)
+    monkeypatch.setattr(hg, "PROBE_BLOCK", 9)
+    probe = hg.FaceProbe(10, torch.randn(192))
+    kw = dict(adaptive_percent=20, hierarchical=True, preserve_audio=2, check_interval=2)
+    # Blocks 0 and 1 are native, 2 and 3 transition, 4 and 5 compressed, 6 onwards native.
+    expected, lens = _run(dm, 2, 6, **kw)
+    out, sizes = _run(dm, 2, 1, **kw, faces=probe, early_exit=True, exit_threshold=0.)
+    assert sizes == lens and sizes[5] < sizes[6] and len(set(sizes[6:])) == 1
+    assert probe.score is not None and probe.score.numel() == 40
+    for a, b in zip(expected, out):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)
+
+
+def test_early_exit_threshold_inclusive(monkeypatch):
+    plan = hg.EarlyExitPlan(torch.arange(16)[:, None], 40, 32, 5, 4, .25, .8, torch.randn(16, 8))
+    scores = iter((.24, .25))
+    monkeypatch.setattr(plan, "drift", lambda h: next(scores))
+    assert not plan.check(None, 9)
+    assert plan.check(None, 13)
+
+
+def test_endpoint_budgets():
+    g = hg.Hourglass(_make_tiny_h3_model(), 0, 0, adaptive_percent=15, opening_budget=35, finishing_budget=28)
+    schedule = torch.tensor([1., .98, .9, .8, 0.])
+    assert [g.budget(dict(sample_sigmas=schedule, sigmas=s[None])) for s in schedule[:-1]] == [35, 15, 15, 28]
+    assert g.budget({}) == 15
+
+
+@pytest.mark.parametrize("gain", [.95, 1.05])
+def test_detail_gain_preserves_group_means(gain):
+    from types import SimpleNamespace
+    g = hg.Hourglass(_make_tiny_h3_model(), 0, 0, detail_gain=gain)
+    cells = [torch.tensor([[0]]), torch.tensor([[2, 1]]), torch.tensor([[6, 3, 5, 4]])]
+    x = torch.randn(7, 8)
+    before = torch.randn(3, 8)
+    state = SimpleNamespace(va=0, fine=x.clone(), before=before, index=cells)
+    out = g.split(state, before + 2.)
+    for group in cells:
+        mean = x[group].mean(1, keepdim=True)
+        torch.testing.assert_close(out[group], mean + 2. + gain * (x[group] - mean))
+
+
+def test_quality_preset_and_example_agree():
+    import json
+    schema = _module("nodes").MiniMaxH3TokenHourglass.INPUT_TYPES()
+    defaults = {k: spec[1]["default"] for group in ("required", "optional") for k, spec in schema[group].items() if k != "model"}
+    expected = dict(first_blocks=6, last_blocks=14, face_percent=9, adaptive_percent=16,
+                    hierarchical=True, temporal_protection=.2, temporal_consistency=.3,
+                    preserve_audio=0, dynamic=False, early_exit=False, detail_gain=1)
+    assert expected.items() <= defaults.items()
+    workflow = json.loads((ROOT / "example_workflows/h3_hourglass_2k_turbo.json").read_text())
+    node = next(n for n in workflow["nodes"] if n["type"] == "MiniMaxH3TokenHourglass")
+    assert node["widgets_values_named"] == dict(zip(defaults, node["widgets_values"], strict=False))
+    assert node["widgets_values"] == list((defaults | {"live_metrics": True}).values())
+
+
+def test_live_panel_does_not_change_the_result_and_reports_the_real_tokens():
+    dm = _make_tiny_h3_model(layers=8); video = T * (H // 2) * (W // 2)
+    x = [torch.randn(1, 24, T, H, W, generator=torch.manual_seed(3)), torch.randn(1, 32, 2, 6, generator=torch.manual_seed(4))]
+    text = torch.randn(1, 5, 64, generator=torch.manual_seed(1))
+
+    def run(notify, start=1.0):
+        glass = hg.Hourglass(dm, 2, 2, start, faces=hg.FaceProbe(9.0, torch.ones(192)), adaptive_percent=30.0, hierarchical=True,
+                             temporal_protection=0.2)
+        glass.notify = notify
+        out = []
+        for sigma in (0.8, 0.5):
+            opts = {"patches_replace": {"dit": {("double_block", i): glass.block(i) for i in range(glass.begin, glass.stop + 1)}},
+                    "sigmas": torch.tensor([sigma]), "sample_sigmas": torch.tensor([0.8, 0.5, 0.0])}
+            call = lambda x, t, c, o, **kw: dm(x, t, c, transformer_options=o, **kw)
+            with torch.no_grad():
+                out.append(glass.wrapper(call, x, torch.tensor([sigma * 1000]), text, opts, minimax_payload={})[0])
+        return out
+
+    events = []
+    plain, shown = run(None), run(lambda **data: events.append(data))
+    assert all(torch.equal(a, b) for a, b in zip(plain, shown))
+    json.dumps(events)
+    starts, merges, ends = ([e for e in events if e["stage"] == s] for s in ("Starting", "Merge", "Complete"))
+    assert [(e["step"], e["steps"], e["merging"]) for e in starts] == [(1, 2, True), (2, 2, True)]
+    assert all(e["picture"]["image"].startswith("data:image/jpeg") and e["tokens"] == video and e["seconds"] >= 0 for e in ends)
+    for e in merges:
+        cells, share = e["map"], e["map"]["share"]
+        assert len(base64.b64decode(cells["cells"])) == cells["frames"] * cells["rows"] * cells["cols"]
+        assert e["fine"] == video and e["kept"] == round(video / 4 * (share[0] + 2 * share[1] + 4 * (share[2] + share[3])))
+    assert merges[1]["map"]["share"][3] > 0  # the face probe starts at the second step
+    events.clear(); run(lambda **data: events.append(data), start=0.6)
+    assert [e["merging"] for e in events if e["stage"] == "Starting"] == [False, True]

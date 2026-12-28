@@ -1,6 +1,6 @@
 # How the Token Hourglass works
 
-This document explains the method in detail: what is slow in MiniMax-H3, what the node changes, why it works without training, and what fails. Statements marked **measured** come from our own tests on an RTX 5090.
+This document explains the Token Hourglass in detail (for the Grow Sampler, see [GROW.md](GROW.md)): what is slow in MiniMax-H3, what the node changes, why it works without training, and what fails. Statements marked **measured** come from our own tests on an RTX 5090.
 
 "2K" is in quotes because it describes the frame size, 2048x1152, and not the definition: fine detail comes out softer than with native H3 at the same size.
 
@@ -54,7 +54,7 @@ In patch notation (latent frames x height x width) the native token is `1x2x2` a
 
 ## 3. One step, in detail
 
-Sections 3–6 describe the default workflow. [Section 8](#8-experimental-options) explains how the optional controls change the merge and attention.
+Sections 3–6 describe the original 4/16 benchmark. New nodes use the [6/14 quality preset](../README.md#recommended-settings). [Section 8](#8-experimental-options) explains how the optional controls change the merge and attention.
 
 ### 3.1 Merge, before block 4
 
@@ -98,7 +98,7 @@ Blocks 34 to 49 receive the full number of tokens, with the fine detail of block
 | Configuration | Result |
 |---|---|
 | 1 native block at the start | the picture breaks |
-| 4 at the start, 16 at the end | works; this is the default |
+| 4 at the start, 16 at the end | works; the original default |
 | 4 at the start, 26 at the end | better faces, about 1.4x faster than native instead of about 1.8x |
 
 Our explanation, which we have not proven: the first blocks turn noisy patches into a stable description, and averaging before that destroys information. The last blocks turn the description back into exact detail, and need every token for it.
@@ -183,7 +183,7 @@ These reasons are our interpretation. The weak points themselves are what we saw
 
 ## 8. Experimental options
 
-These are off by default.
+The options in this list are off by default. The adaptive controls further down are part of the current preset: adaptive merging at 16%, hierarchical merging, temporal protection 0.2 and temporal consistency 0.3.
 
 - **`keep_norm`**: the mean of four different vectors is shorter than the vectors themselves. This option scales the merged token back to their average length.
 - **`size_bias`**: in attention, one merged token counts as one, although it stands for four. This adds `size_bias x log(4)` to its attention score, so with 1 it counts exactly like four copies. It is the "proportional attention" of [ToMe](https://arxiv.org/abs/2210.09461). In our test on three clips it did not bring the result closer to native H3. It switches to PyTorch attention, which can be slower.
@@ -219,7 +219,7 @@ Both controls require adaptive merging and keep its token count fixed.
 - `temporal_protection` uses the previous denoising step’s clean latent estimate. It averages absolute changes across channels and each 4×4 latent patch, takes the larger change to either adjacent latent frame and normalizes by the clip maximum. A value of 0.2 blends 20% motion with 80% spatial score when motion is available. The first step has no previous estimate. Camera movement and lighting changes can also attract the budget.
 - `temporal_consistency` blends the resulting score with its local temporal mean at the same spatial location. At 0.3 the mean contributes 30%. The window spans the current latent frame and its available immediate neighbors. This smooths priorities without tracking a moving person or locking the merge pattern.
 
-Start with both controls off. Test motion alone, smoothing alone and then both on the same walking shot. Watch whether a planted foot stays fixed relative to the pavement.
+To judge them, start with both controls off. Test motion alone, smoothing alone and then both on the same walking shot. Watch whether a planted foot stays fixed relative to the pavement.
 
 ## 9. Comparison with Token Merging (ToMe)
 
@@ -244,7 +244,10 @@ Merging once avoids comparing tokens in every block, and the MLP gets faster too
 | [`hourglass.py`](../hourglass.py) | merge, split, face probe and native-step memory |
 | [`tokens.py`](../tokens.py) | how tokens are grouped, and which cells stay native |
 | [`sized_attention.py`](../sized_attention.py) | attention for `preserve_audio`, `size_bias` and `light_blocks` |
+| [`dynamic.py`](../dynamic.py) | budget changes and early exit inside a step |
+| [`grow.py`](../grow.py), [`weights.py`](../weights.py) | the [Grow Sampler](GROW.md) and its downloads |
+| [`monitor.py`](../monitor.py), [`web/`](../web) | data and drawing of the live panels |
 | [`face_probe.safetensors`](../face_probe.safetensors) | the face direction for block 28 |
-| [`tests/test_hourglass.py`](../tests/test_hourglass.py) | tests on a tiny random H3 model |
+| [`tests/`](../tests) | tests on a tiny random H3 model and on a stand-in for Grow |
 
 The node uses ComfyUI's block replacement (`patches_replace["dit"]`) and never edits the weights. Bypassing it restores the original model.
