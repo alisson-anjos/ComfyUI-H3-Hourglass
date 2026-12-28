@@ -138,3 +138,46 @@ def test_example_workflows_match_the_nodes(name):
                 if isinstance(spec[0], list) or spec[0] in ("INT", "FLOAT", "BOOLEAN"):
                     count += 1 + bool(spec[1].get("control_after_generate"))
             assert len(node["widgets_values"]) == count
+
+
+@pytest.mark.parametrize("names", [
+    "latent model_name mode align device precision",
+    "latent model_name mode align enable_chunking device precision",
+    "latent model_name mode align enable_temporal_chunking force_unload device precision",
+])
+def test_works_with_each_version_of_the_upscaler_pack(monkeypatch, names):
+    got = {}
+    scope = {"got": got}
+    exec(f"def execute({', '.join(names.split())}):\n    got.update(locals())\n    return ({{'samples': latent['samples']}},)", scope)
+    pack = type("Pack", (), {"execute": staticmethod(scope["execute"])})
+    comfy_nodes = types.SimpleNamespace(NODE_CLASS_MAPPINGS={"MinimaxH3LatentUpscaler3D": pack})
+    monkeypatch.setitem(sys.modules, "nodes", comfy_nodes)
+    monkeypatch.setattr(grow.weights, "resolve", lambda name: "/elsewhere/" + name)
+    z = torch.zeros(1, 24, 2, 4, 4)
+    assert grow.H3Resize("m", "bf16", True).upscale(z, 2.0) is z
+    assert set(got) == set(names.split())
+    assert got["precision"] == "bf16" and got["device"] == "cuda" and got["mode"]["scale"] == 2.0
+    assert got.get("force_unload", True) is True
+    assert got["model_name"] == ("m" if "force_unload" in names else "/elsewhere/m")
+
+
+def test_an_unknown_upscaler_option_gives_a_clear_error():
+    pack = type("Pack", (), {"execute": staticmethod(lambda latent, surprise: None)})
+    with pytest.raises(RuntimeError, match="surprise"):
+        grow.upscaler_arguments(pack, {"latent": 1})
+
+
+def test_an_old_taeh3_file_is_replaced_by_a_copy(monkeypatch):
+    import comfy.sd
+    import comfy.utils
+
+    weights, asked = grow.weights, []
+    files = {weights.TAE: {"1.weight": 0}, weights.TAE_COPY: {"decoder.22.bias": 0}}
+    monkeypatch.setattr(weights, "resolve", lambda name: asked.append(name) or name)
+    monkeypatch.setattr(comfy.utils, "load_torch_file", files.__getitem__)
+    monkeypatch.setattr(comfy.sd, "VAE", lambda sd: types.SimpleNamespace(first_stage_model=sd))
+    assert "decoder.22.bias" in weights.load_tae().first_stage_model
+    assert asked == [weights.TAE, weights.TAE_COPY]
+    monkeypatch.setattr(comfy.sd, "VAE", lambda sd: types.SimpleNamespace(first_stage_model=None))
+    with pytest.raises(RuntimeError, match="Update ComfyUI"):
+        weights.load_tae()

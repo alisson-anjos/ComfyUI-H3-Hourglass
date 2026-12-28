@@ -9,6 +9,7 @@ import threading
 import urllib.request
 
 TAE = "taeh3.safetensors"
+TAE_COPY = "taeh3_grow.safetensors"  # used when the user already has another file named TAE
 H3 = "minimax_h3_latent_upscaler_3d_bf16.safetensors"
 FILES = {
     TAE: (
@@ -22,6 +23,7 @@ FILES = {
         "4f57821f5837f32f7142b67d815606dbd7550f194e5c769f7d6c3f83b146a5e6",
     ),
 }
+FILES[TAE_COPY] = FILES[TAE]
 _lock = threading.Lock()
 log = logging.getLogger(__name__)
 
@@ -70,7 +72,7 @@ def resolve(name):
     import comfy.utils
     import comfy.model_management
 
-    category = "vae_approx" if name == TAE else "latent_upscale_models"
+    category = "vae_approx" if name in (TAE, TAE_COPY) else "latent_upscale_models"
     local = folder_paths.get_full_path(category, name)
     if local:
         return local
@@ -94,3 +96,18 @@ def resolve(name):
         raise RuntimeError(
             f"Could not install {name} in {directory}. Download manually from {FILES[name][0]} ({exc})"
         ) from exc
+
+
+def load_tae():
+    """TAEH3 as a ComfyUI VAE. An older file with the same name but another layout is left alone and replaced by a copy."""
+    import comfy.sd
+    import comfy.utils
+
+    sd = comfy.utils.load_torch_file(resolve(TAE))
+    if "decoder.22.bias" not in sd:
+        log.warning("[Grow] %s is an older version that ComfyUI cannot open; using %s instead", TAE, TAE_COPY)
+        sd = comfy.utils.load_torch_file(resolve(TAE_COPY))
+    vae = comfy.sd.VAE(sd=sd)
+    if vae.first_stage_model is None:
+        raise RuntimeError("This ComfyUI version cannot open TAEH3. Update ComfyUI to 0.34 or newer, or select the H3 3D upscaler.")
+    return vae

@@ -4,6 +4,7 @@ The first steps draw composition and motion with few tokens. The clean estimate 
 the remaining steps run at the final size. The audio keeps its own trajectory through the whole run.
 """
 
+import inspect
 import logging
 import math
 import time
@@ -13,7 +14,6 @@ import torch
 import torch.nn.functional as F
 
 import comfy.samplers
-import comfy.sd
 import comfy.utils
 import folder_paths
 from comfy.ldm.minimax.model import PackedLayout
@@ -92,15 +92,33 @@ class H3Resize:
 
     def upscale(self, z, factor):
         node, path = self.prepare()
-        return node.execute(
-            {"samples": z},
-            path,
-            {"mode": "scale by multiplier", "scale": factor},
-            16,
-            self.chunking,
-            "cuda",
-            self.precision,
-        )[0]["samples"]
+        # New versions of the pack search every model folder but refuse a path. Old ones only look in the first folder.
+        by_name = "force_unload" in inspect.signature(node.execute).parameters
+        values = {
+            "latent": {"samples": z},
+            "model_name": self.model_name if by_name else path,
+            "mode": {"mode": "scale by multiplier", "scale": factor},
+            "align": 16,
+            "enable_chunking": self.chunking,
+            "enable_temporal_chunking": self.chunking,
+            "force_unload": True,  # the large steps need the memory
+            "device": "cuda",
+            "precision": self.precision,
+        }
+        return node.execute(**upscaler_arguments(node, values))[0]["samples"]
+
+
+def upscaler_arguments(node, values):
+    """The upscaler pack renames and adds options between versions: match them by name."""
+    known = inspect.signature(node.execute).parameters
+    if any(p.kind is p.VAR_KEYWORD for p in known.values()):
+        return values
+    defaults = {i.id: i.default for i in node.define_schema().inputs if getattr(i, "default", None) is not None} if hasattr(node, "define_schema") else {}
+    found = {k: values.get(k, defaults.get(k)) for k in known if k in values or k in defaults}
+    missing = [k for k, p in known.items() if k not in found and p.default is p.empty]
+    if missing:
+        raise RuntimeError(f"This version of Comfyui_Minimax_h3_latent_Upscaler needs options Grow does not know: {', '.join(missing)}. Select TAEH3 or report it.")
+    return found
 
 
 def grow_guides(payload, plan, tae):
@@ -578,8 +596,7 @@ class MiniMaxH3Grow:
             raise ValueError("MiniMax-H3 audiovisual model required.")
         tae = None
         if plan.upscaler is None:
-            path = weights.resolve(weights.TAE)
-            tae = comfy.sd.VAE(sd=comfy.utils.load_torch_file(path))
+            tae = weights.load_tae()
         elif isinstance(plan.upscaler, H3Resize):
             plan.upscaler.prepare()
         m = model.clone()

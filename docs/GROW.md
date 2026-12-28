@@ -74,7 +74,7 @@ With `Percentage` at 40 / 20, the steps split like this:
 | `TAEH3` (default) | small decoder, bicubic resize, small encoder | nothing. Downloads 22 MB on first use. |
 | H3 3D | a network that enlarges the latent directly | the [Comfyui_Minimax_h3_latent_Upscaler](https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler) node pack. The weights (690 MB) download on first use. |
 
-Both downloads come from a fixed version and are checked with SHA-256. Files you already have in `models/vae_approx` or `models/latent_upscale_models` are used first. The timings above used TAEH3.
+Both downloads come from a fixed version and are checked with SHA-256. Files you already have in `models/vae_approx` or `models/latent_upscale_models` are used first. If your `taeh3.safetensors` is an older version that ComfyUI cannot open, it is left alone and the right one is saved next to it as `taeh3_grow.safetensors`. The timings above used TAEH3.
 
 ## References and Add Guide
 
