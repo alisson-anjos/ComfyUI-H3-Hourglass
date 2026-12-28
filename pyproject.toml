@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-h3-hourglass"
 description = "Token Hourglass for MiniMax-H3 Video: up to 1.85x faster sampling at 2048x1152, without training. The middle blocks work on merged tokens, and small faces stay on native tokens."
-version = "1.0.0"
+version = "1.1.0"
 license = {file = "LICENSE"}
 dependencies = []
 

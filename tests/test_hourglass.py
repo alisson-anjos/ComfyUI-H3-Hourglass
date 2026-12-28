@@ -218,3 +218,62 @@ def test_every_input_has_a_tooltip_and_the_node_refuses_other_models():
 
     with pytest.raises(ValueError, match="MiniMax-H3"):
         node().patch(Other(), 4, 16, 1.0, 0.0, False)
+
+
+@pytest.mark.parametrize("hierarchical", [False, True])
+def test_adaptive_h3_budget(hierarchical):
+    dm = _make_tiny_h3_model()
+    _, base = _run(dm, 0)
+    out, lens = _run(dm, 0, adaptive_percent=20, hierarchical=hierarchical,
+                     detail_percent=10, x0=torch.randn(1, 24, T, H, W))
+    assert lens[0] == base[0] + 3 * round(T * H * W / 16 * .2)
+    assert torch.isfinite(out[0]).all()
+
+
+def test_adaptive_selection_and_pairing():
+    tok = _module("tokens")
+    groups = tok.merged_groups(1, 4, 40)
+    cells = groups.index[0]
+    fine = torch.ones(40, 2)
+    fine[cells[5]] = torch.tensor([[1., 0], [-1., 0], [1., 0], [-1., 0]])
+    assert set(tok.adaptive_groups(groups, fine, 10).index[0].flatten().tolist()) == set(cells[5].tolist())
+    faces = torch.arange(10) == 1
+    native, pairs, coarse = tok.adaptive_groups(groups, fine, 20, faces, hierarchical=True).index
+    assert torch.equal(native.flatten(), cells[1])
+    assert torch.equal(pairs[:2], cells[5][[0, 2, 1, 3]].reshape(2, 2))
+    assert len(native) + len(pairs) + len(coarse) == 16
+    assert torch.equal(torch.cat([x.flatten() for x in (native, pairs, coarse)]).sort().values, torch.arange(40))
+
+
+def test_transition_preserves_prefix_and_samples_video_keys():
+    q, k, v = torch.randn(3, 1, 2, 19, 8)
+    keys = torch.tensor([0, 1, 2, 3, 7, 11, 15])
+
+    def att(q, k, v, heads, **kw):
+        return torch.nn.functional.scaled_dot_product_attention(q, k, v).transpose(1, 2).flatten(2)
+
+    out = hg.preserve_prefix(3, keys)(att, q, k, v, 2, skip_reshape=True)
+    torch.testing.assert_close(out[:, :3], att(q, k, v, 2)[:, :3])
+    torch.testing.assert_close(out[:, 3:], att(q[:, :, 3:], k[:, :, keys], v[:, :, keys], 2))
+
+
+def test_transition_h3_and_temporal_controls():
+    dm = _make_tiny_h3_model()
+    native, full = _run(dm)
+    out, lens = _run(dm, 0, preserve_audio=1, adaptive_percent=20, hierarchical=True,
+                     temporal_protection=.2, temporal_consistency=.3, x0=torch.randn(1, 24, T, H, W))
+    assert lens == [full[0], full[1] - 96] and all(y.isfinite().all() for y in out)
+    assert not torch.equal(out[0], native[0])
+    single, _ = _run(dm, 0, last=1, preserve_audio=1)
+    assert not torch.equal(single[0], native[0])
+    bypass, _ = _run(dm, 0, preserve_audio=1, end_sigma=.9)
+    torch.testing.assert_close(bypass[1], native[1])
+
+
+def test_motion_budget():
+    tok = _module("tokens")
+    g = tok.merged_groups(3, 4, 8)
+    x0 = torch.zeros(1, 24, 3, 4, 8)
+    x0[:, :, 1:, :, 4:] = 1
+    plan = tok.adaptive_groups(g, torch.ones(24, 4), 33, steps=3, x0=x0, protection=.3)
+    assert torch.equal(plan.index[0].flatten(), g.index[0][[1, 3]].flatten())

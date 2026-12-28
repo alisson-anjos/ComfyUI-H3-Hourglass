@@ -68,6 +68,41 @@ Load model -> Sigma shift -> Attention -> LoRAs -> Token Hourglass -> Guider -> 
 | Sigmas (6 steps) | `1.0, 0.983607, 0.96, 0.923077, 0.857143, 0.705882, 0.0` |
 | Sigma shift | video 12, audio 3 |
 
+### Experimental adaptive merging
+
+Set `adaptive_percent` to 20, `face_percent` to 10 and `detail_percent` to 0 for a first comparison.
+Keep `hierarchical` off to test local cosine selection alone, then turn it on to test pairs.
+Set `adaptive_percent` back to 0 to restore the original selection logic.
+
+The adaptive budget is shared across the video. Each selected 2×2 cell costs three extra tokens.
+Face candidates get priority, followed by detail candidates. Within each tier the least similar cells
+rank first, using the mean of six pairwise cosine similarities at the merge input.
+Setting face protection equal to the budget can leave no room for other candidates after step one.
+The first step uses the full budget even without a previous face map, so it can cost more than the original first step.
+
+Hierarchical mode trades up to half of the native cell slots for three times as many cells
+split into two pairs each. It chooses the pairing with the largest summed cosine similarity
+and reserves native slots for faces first. Both modes use the same video token count at a given budget.
+Full-model speed and visual quality have not been benchmarked for these modes.
+
+### Experimental audio and motion controls
+
+All three controls default to zero. Change one at a time with the same seed and sampler.
+
+- `preserve_audio` counts transition blocks at the start of the middle range. Try 2 with
+  `first_blocks=4` and compare against both the original run and `first_blocks=6` with
+  `preserve_audio=0`. In transition blocks, audio, text and references read all keys.
+  Video queries read the prefix plus one rotating key per 2×2 cell. Projections and MLPs
+  still process every token. This costs memory and time. The ordinary adaptive merge starts
+  afterwards. The transition replaces the usual merge and face selection in those blocks.
+  It cannot guarantee the original audio, since the visual states still evolve differently.
+  A value covering the entire middle range leaves no ordinary merge or light blocks.
+- `temporal_protection` blends spatial dissimilarity with frame-to-frame changes in the
+  previous clean latent estimate. Try 0.2. It needs adaptive merging and a previous step.
+  Camera motion and lighting changes can also score highly.
+- `temporal_consistency` smooths adaptive scores over up to three neighboring latent frames.
+  Try 0.3. It does not track objects or force the same pairing across frames.
+
 **Want better faces?** Raise `last_blocks` to 26. In a 20-step, 39-frame test this took 60 s against 82 s for native H3, so the gain drops to about 1.4x.
 
 **Want more speed?** Set `face_percent` to 0 in scenes without people.
@@ -76,7 +111,7 @@ Load model -> Sigma shift -> Attention -> LoRAs -> Token Hourglass -> Guider -> 
 
 MiniMax-H3 has 50 transformer blocks. Normally all of them process one token for every 32x32 pixels of each latent frame. At 2048x1152 that is a lot of tokens, and attention gets expensive quickly as the number grows.
 
-The Hourglass changes only the middle:
+With the default settings, Hourglass changes only the middle blocks.
 
 ```
 blocks 0-3      native tokens (32x32 px)     read the fine detail
@@ -115,10 +150,15 @@ Experimental, off by default:
 | Input | What it does |
 |---|---|
 | `keep_norm` | Rescales merged tokens to the average length of the originals. |
-| `detail_percent` | Protects the most detailed areas instead of faces. It did not work well on crowds. |
+| `detail_percent` | Prioritizes detailed areas alongside face protection. It did not work well on crowds. |
 | `native_every` | Runs every n-th step native and reuses its detail. For 15 steps or more with a deterministic sampler such as `euler`; not for LCM. |
 | `size_bias` | 1 makes a merged token weigh as much as the four it replaces in the attention. |
 | `light_blocks` | Makes some of the last blocks cheaper by reading fewer tokens. |
+| `adaptive_percent` | Sets a shared budget for face, detail and cosine-based selection. 0 restores the original selector. |
+| `hierarchical` | Allows pairs within 2×2 cells when adaptive selection is enabled. |
+| `preserve_audio` | Number of transition blocks with full attention for audio and text before merging. |
+| `temporal_protection` | Gives changing regions higher priority within the adaptive budget. |
+| `temporal_consistency` | Smooths adaptive scores across adjacent latent frames. |
 
 ## Known limits
 

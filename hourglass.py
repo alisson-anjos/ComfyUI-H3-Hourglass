@@ -17,8 +17,8 @@ import comfy.model_prefetch
 import comfy.patcher_extension
 from comfy.ldm.minimax.model import rope_rotation_table
 
-from .sized_attention import override
-from .tokens import DetailMap, detail_score, merged_groups, split_cells, top_cells
+from .sized_attention import override, preserve_prefix
+from .tokens import adaptive_groups, DetailMap, detail_score, merged_groups, split_cells, top_cells
 
 
 PROBE_BLOCK = 28
@@ -93,10 +93,16 @@ class Hourglass:
 
     def __init__(self, dm, first: int, last: int, start_sigma: float = 1.0, end_sigma: float = 0.0, keep_norm: bool = False,
                  detail_percent: float = 0.0, faces: FaceProbe | None = None,
-                 memory: DetailMemory | None = None, size_bias: float = 0.0, light: int = 0):
+                 memory: DetailMemory | None = None, size_bias: float = 0.0, light: int = 0,
+                 adaptive_percent: float = 0.0, hierarchical: bool = False, preserve_audio: int = 0,
+                 temporal_protection: float = 0.0, temporal_consistency: float = 0.0):
         self.dm, self.begin, self.stop = dm, first, len(dm.blocks) - last - 1
+        self.merge_at = min(self.stop + 1, first + preserve_audio)
+        self.temporal_protection = temporal_protection
+        self.temporal_consistency = temporal_consistency
         self.start_sigma, self.end_sigma, self.keep_norm = start_sigma, end_sigma, keep_norm
-        self.detail = DetailMap(detail_percent) if detail_percent > 0 else None
+        self.adaptive_percent, self.hierarchical = adaptive_percent, hierarchical
+        self.detail = DetailMap(detail_percent) if detail_percent > 0 or (temporal_protection and adaptive_percent) else None
         self.faces, self.memory = faces, memory
         self.size_bias, self.light = float(size_bias), int(light)
         self.cells: tuple | None = None
@@ -121,15 +127,21 @@ class Hourglass:
             return SimpleNamespace(native=True, fine=h[va:vb].clone(), va=va, key=key, cells=groups.index[0].to(h.device),
                                    rows=rows, cols=cols, sigma=sigma)
         keep = torch.zeros(groups.index[0].shape[0], dtype=torch.bool)
+        detail = found = x0 = None
         if self.detail is not None:
             x0 = self.detail.current((1, 24, steps, height, width), sigma)
-            if x0 is not None:
-                keep |= top_cells(detail_score(x0), self.detail.percent)
+            if x0 is not None and self.detail.percent:
+                detail = top_cells(detail_score(x0), self.detail.percent)
+                keep |= detail
         if self.faces is not None:
             found = self.faces.cells(keep.numel(), sigma)
             if found is not None:
                 keep |= found
-        groups = split_cells(groups, keep)
+        if self.adaptive_percent > 0:
+            groups = adaptive_groups(groups, h[va:vb], self.adaptive_percent, found, detail, self.hierarchical,
+                                     steps, self.temporal_consistency, x0, self.temporal_protection)
+        else:
+            groups = split_cells(groups, keep)
         positions = torch.cat([layout.position_ids[:va], groups.positions(layout.position_ids[va:vb])])
         fine = h[va:vb]
         index = [cells.to(h.device) for cells in groups.index]
@@ -179,15 +191,37 @@ class Hourglass:
             self.detail.remember(x[0], out[0], float(timestep.flatten()[0]) / 1000.0)
         return out
 
+    def transition(self, args, extra, index):
+        """Keep native hidden states and positions until the first regular merge."""
+        opts, layout = args["transformer_options"], args["layout"]
+        sigmas = opts.get("sigmas")
+        sigma = float(sigmas.flatten()[0]) if sigmas is not None else 0.0
+        va, vb, kind = layout.segments[-1]
+        _, steps, height, width, _ = layout.signature
+        if (kind != "video" or vb - va != steps * (height // 2) * (width // 2)
+                or (sigmas is not None and not self.end_sigma <= sigma <= self.start_sigma)
+                or self.adaptive_percent >= 100 or torch.is_tensor(args["mod_segments"][-1][2])):
+            return extra["original_block"](args)
+        key = tuple(opts.get("cond_or_uncond", ()))
+        if self.memory is not None and self.memory.is_native(key, sigma, vb - va):
+            return extra["original_block"](args)
+        # One rotating representative per cell for video queries, all prefix keys retained.
+        cells = merged_groups(steps, height, width).index[0]
+        keys = torch.cat((torch.arange(va), va + cells[:, (index - self.begin) % 4])).to(args["img"].device)
+        options = {**opts, "optimized_attention_override": preserve_prefix(va, keys)}
+        return extra["original_block"]({**args, "transformer_options": options})
+
     def block(self, index: int):
         def replace(args, extra):
-            if index == self.begin:
+            if index < self.merge_at:
+                return self.transition(args, extra, index)
+            if index == self.merge_at:
                 self.state = self.merge(args)
             state = self.state
             if state is None:
                 return extra["original_block"](args)
             if state.native:
-                if self.faces is not None and index == min(max(PROBE_BLOCK, self.begin), self.stop):
+                if self.faces is not None and index == min(max(PROBE_BLOCK, self.merge_at), self.stop):
                     every = torch.arange(state.fine.shape[0], device=state.fine.device)[:, None]
                     self.faces.read(args["img"][state.va :], [every], state.rows, state.cols, state.sigma)
                 out = extra["original_block"](args)
@@ -195,9 +229,9 @@ class Hourglass:
                     self.state = None
                     self.memory.store(state.key, out["img"][state.va :] - state.fine, state.cells)
                 return out
-            h = state.h if index == self.begin else args["img"]
+            h = state.h if index == self.merge_at else args["img"]
             state.h = None
-            if self.faces is not None and index == min(max(PROBE_BLOCK, self.begin), self.stop):
+            if self.faces is not None and index == min(max(PROBE_BLOCK, self.merge_at), self.stop):
                 self.faces.read(h[state.va :], state.index, state.rows, state.cols, state.sigma)
             inner = {**args, "img": h, "mod_segments": state.mod_segments, "rope_freqs": state.rope_freqs}
             if state.attention is not None:

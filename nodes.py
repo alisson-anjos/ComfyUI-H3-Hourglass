@@ -56,6 +56,20 @@ class MiniMaxH3TokenHourglass:
                 "light_blocks": ("INT", {"default": 0, "min": 0, "max": 40, "tooltip":
                     "Makes this many of the last_blocks cheaper: they still update every native token, but look at only one token of "
                     "each merged cell. Experimental. 0 = off."}),
+                "adaptive_percent": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 100.0, "step": 1.0, "tooltip":
+                    "Experimental fixed budget in percent of native cells. Faces first, then detail, then local cosine "
+                    "dissimilarity. Try 20 with face_percent 10. 0 keeps the original behavior."}),
+                "hierarchical": ("BOOLEAN", {"default": False, "tooltip":
+                    "With adaptive_percent enabled, spend up to half the budget on similar pairs inside 2x2 cells. "
+                    "Set face_percent below the budget to leave room for pairs."}),
+                "preserve_audio": ("INT", {"default": 0, "min": 0, "max": 50, "tooltip":
+                    "Number of initial middle blocks where audio and text read full video keys. Video reads one key "
+                    "per cell. Try 1 or 2. Costs time and memory. 0 = off."}),
+                "temporal_protection": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip":
+                    "With adaptive merging, prioritize cells changing across latent frames in the previous clean "
+                    "estimate. Try 0.2. No effect on the first step."}),
+                "temporal_consistency": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip":
+                    "With adaptive merging, smooth cell scores across neighboring latent frames. Try 0.3."}),
             },
         }
 
@@ -65,7 +79,8 @@ class MiniMaxH3TokenHourglass:
     CATEGORY = "model/patch/minimax"
 
     def patch(self, model, first_blocks, last_blocks, start_sigma, end_sigma, keep_norm, detail_percent=0.0, face_percent=20.0,
-              native_every=0, size_bias=0.0, light_blocks=0):
+              native_every=0, size_bias=0.0, light_blocks=0, adaptive_percent=0.0, hierarchical=False,
+              preserve_audio=0, temporal_protection=0.0, temporal_consistency=0.0):
         dm = model.get_model_object("diffusion_model")
         if type(dm).__name__ != "MiniMaxH3Model":
             raise ValueError(f"Token Hourglass only works with the MiniMax-H3 video model, not with {type(dm).__name__}.")
@@ -76,7 +91,8 @@ class MiniMaxH3TokenHourglass:
             dm, first_blocks, last_blocks, start_sigma, end_sigma, keep_norm, detail_percent,
             FaceProbe(face_percent) if face_percent > 0 else None,
             DetailMemory(native_every) if native_every > 0 else None,
-            size_bias, min(light_blocks, last_blocks),
+            size_bias, min(light_blocks, last_blocks), adaptive_percent, hierarchical,
+            preserve_audio, temporal_protection, temporal_consistency,
         )
         blocks = {i: hourglass.block(i) for i in range(hourglass.begin, hourglass.stop + 1)}
         blocks.update({i: hourglass.light_block(i) for i in range(hourglass.stop + 1, hourglass.stop + 1 + hourglass.light)})

@@ -40,3 +40,16 @@ def override(log_size: torch.Tensor, keys: torch.Tensor | None = None):
         return out if kwargs.get("skip_output_reshape") else out.transpose(1, 2).reshape(1, -1, heads * out.shape[-1])
 
     return attention
+
+
+def preserve_prefix(video_start: int, keys: torch.Tensor):
+    """Keep full K/V for text, references and audio. Only video queries use sampled video keys."""
+    def attention(func, q, k, v, heads, *args, **kwargs):
+        if not kwargs.get("skip_reshape") or kwargs.get("mask") is not None or not video_start:
+            return func(q, k, v, heads, *args, **kwargs)
+        prefix = func(q[:, :, :video_start], k, v, heads, *args, **kwargs)
+        video = func(q[:, :, video_start:], k.index_select(2, keys), v.index_select(2, keys),
+                     heads, *args, **kwargs)
+        return torch.cat((prefix, video), dim=2 if kwargs.get("skip_output_reshape") else 1)
+
+    return attention
